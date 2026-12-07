@@ -1,0 +1,11 @@
+# name<TAB>source_id<TAB>path<TAB>invocation_policy
+frontend-design	anthropic-claude-code	plugins/frontend-design/skills/frontend-design	default
+docx	anthropic-skills	skills/docx	default
+xlsx	anthropic-skills	skills/xlsx	default
+pptx	anthropic-skills	skills/pptx	default
+vercel-react-best-practices	vercel-agent-skills	skills/react-best-practices	default
+web-design-guidelines	vercel-agent-skills	skills/web-design-guidelines	default
+security-audit	cloudflare-security-audit	skills/security-audit	default
+modern-web-guidance	modern-web-guidance	skills/modern-web-guidance	default
+grilling	mattpocock-skills	skills/productivity/grilling	explicit-only
+writing-for-agents	mattpocock-skills	skills/productivity/writing-for-agents	default

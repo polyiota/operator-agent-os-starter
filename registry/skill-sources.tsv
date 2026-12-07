@@ -1,0 +1,7 @@
+# id<TAB>url<TAB>commit<TAB>sparse_paths
+anthropic-claude-code	https://github.com/anthropics/claude-code.git	1c229fcd1e1e4e452e29a8f116b45fe4cfe2c528	plugins/frontend-design/skills
+anthropic-skills	https://github.com/anthropics/skills.git	c82f95bc9d46711013adb11f692bcd915f559ce0	skills
+vercel-agent-skills	https://github.com/vercel-labs/agent-skills.git	5a37a6329fbad3666c3207392a6a7c0110e92efb	skills
+cloudflare-security-audit	https://github.com/cloudflare/security-audit-skill.git	c1c8a8c1471069fb0e188eeaff69b8e8db6564a8	skills/security-audit
+modern-web-guidance	https://github.com/GoogleChrome/modern-web-guidance.git	9eb7c2884b645e85d6da1731fcaa96f5146f01a6	skills/modern-web-guidance
+mattpocock-skills	https://github.com/mattpocock/skills.git	f72828b1963140a33111a18bb3c4c64ebac305bc	skills/productivity/grilling,skills/productivity/writing-for-agents

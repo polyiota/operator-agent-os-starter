@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Lightweight seat-addressed Agent Inbox for asynchronous multi-model handoffs.
+
+Each agent reads only its own seat (`claude:demo-co`, `codex:demo-co`, `gemini:ops`).
+Stored locally as JSONL in `.local/agent-inbox.jsonl` using file locking and atomic
+replacement (swap for Notion, Linear, or Postgres when scaling across machines).
+Includes a built-in secret tripwire so tokens are rejected before hitting disk.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sys
+import tempfile
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_STORE = Path(os.environ.get("AGENT_INBOX_STORE", REPO_ROOT / ".local" / "agent-inbox.jsonl"))
+SEAT_RE = re.compile(r"^[a-z][a-z0-9-]*(:[a-z0-9][a-z0-9._-]*)?$")
+SECRET_RE = re.compile(
+    r"(ntn_[A-Za-z0-9]{20,}|secret_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9_-]{20,}"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_seat(seat: str) -> str:
+    if not SEAT_RE.match(seat or ""):
+        raise ValueError(f'Invalid seat "{seat}". Use runtime:project (e.g. claude:demo-co) or a lowercase name.')
+    return seat
+
+
+def check_no_secrets(*texts: str) -> None:
+    for text in texts:
+        if text and SECRET_RE.search(text):
+            raise ValueError("Refused: message contains an obvious credential or private key pattern.")
+
+
+@contextmanager
+def store_lock(store: Path) -> Iterator[None]:
+    store.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = store.with_suffix(store.suffix + ".lock")
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def load_rows(store: Path) -> list[dict]:
+    if not store.exists():
+        return []
+    rows: list[dict] = []
+    for line in store.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rows.append(json.loads(line))
+    return rows
+
+
+def save_rows(store: Path, rows: list[dict]) -> None:
+    store.parent.mkdir(parents=True, exist_ok=True)
+    payload = "\n".join(json.dumps(r, sort_keys=True) for r in rows) + ("\n" if rows else "")
+    fd, tmp_name = tempfile.mkstemp(dir=str(store.parent), prefix=".inbox-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, store)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def find_row(rows: list[dict], msg_id: str) -> dict:
+    for row in rows:
+        if row["id"] == msg_id:
+            return row
+    raise KeyError(f"Message ID not found: {msg_id}")
+
+
+def format_row(row: dict) -> str:
+    lines = [f"[{row['id']}] {row['status']:11s} {row['from']} -> {row['to']} | {row['subject']}"]
+    if row.get("body"):
+        lines.append(f"  body:     {row['body']}")
+    if row.get("question"):
+        lines.append(f"  question: {row['question']}")
+    if row.get("answer"):
+        lines.append(f"  answer:   {row['answer']}")
+    if row.get("result"):
+        lines.append(f"  result:   {row['result']}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Seat-addressed Agent Inbox CLI.")
+    parser.add_argument("--store", type=Path, default=DEFAULT_STORE, help="Path to JSONL inbox file.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_send = sub.add_parser("send", help="Send a handoff to another seat.")
+    p_send.add_argument("--from", dest="sender", required=True)
+    p_send.add_argument("--to", dest="recipient", required=True)
+    p_send.add_argument("--subject", required=True)
+    p_send.add_argument("--body", default="")
+
+    p_check = sub.add_parser("check", help="Show open mail (including body, question, and answer) for a seat.")
+    p_check.add_argument("--seat", required=True)
+
+    p_show = sub.add_parser("show", help="Print full details for one message ID.")
+    p_show.add_argument("id")
+
+    p_claim = sub.add_parser("claim", help="Mark a message claimed.")
+    p_claim.add_argument("id")
+
+    p_needs = sub.add_parser("needs-input", help="Return message to sender with a question.")
+    p_needs.add_argument("id")
+    p_needs.add_argument("--question", required=True)
+
+    p_answer = sub.add_parser("answer", help="Answer a needs_input question and return to recipient.")
+    p_answer.add_argument("id")
+    p_answer.add_argument("--answer", required=True)
+
+    p_done = sub.add_parser("done", help="Mark a message done with a receipt.")
+    p_done.add_argument("id")
+    p_done.add_argument("--result", required=True)
+
+    p_fail = sub.add_parser("fail", help="Mark a message failed with a reason.")
+    p_fail.add_argument("id")
+    p_fail.add_argument("--result", required=True)
+
+    args = parser.parse_args(argv)
+    store = args.store
+
+    try:
+        with store_lock(store):
+            rows = load_rows(store)
+            if args.cmd == "send":
+                sender = validate_seat(args.sender)
+                recipient = validate_seat(args.recipient)
+                check_no_secrets(args.subject, args.body)
+                msg = {
+                    "id": uuid.uuid4().hex[:8],
+                    "created_at": now_iso(),
+                    "updated_at": now_iso(),
+                    "from": sender,
+                    "to": recipient,
+                    "subject": args.subject,
+                    "body": args.body,
+                    "status": "new",
+                    "question": "",
+                    "answer": "",
+                    "result": "",
+                }
+                rows.append(msg)
+                save_rows(store, rows)
+                print(msg["id"])
+                return 0
+
+            if args.cmd == "check":
+                seat = validate_seat(args.seat)
+                matches = [
+                    r
+                    for r in rows
+                    if (r["to"] == seat and r["status"] in ("new", "claimed"))
+                    or (r["from"] == seat and r["status"] == "needs_input")
+                ]
+                if not matches:
+                    print(f"No open mail for {seat}.")
+                    return 0
+                for r in matches:
+                    print(format_row(r))
+                return 0
+
+            if args.cmd == "show":
+                row = find_row(rows, args.id)
+                print(format_row(row))
+                return 0
+
+            if args.cmd == "claim":
+                row = find_row(rows, args.id)
+                row["status"] = "claimed"
+                row["updated_at"] = now_iso()
+                save_rows(store, rows)
+                print(f"claimed {row['id']}")
+                return 0
+
+            if args.cmd == "needs-input":
+                check_no_secrets(args.question)
+                row = find_row(rows, args.id)
+                row["status"] = "needs_input"
+                row["question"] = args.question
+                row["updated_at"] = now_iso()
+                save_rows(store, rows)
+                print(f"needs_input {row['id']}")
+                return 0
+
+            if args.cmd == "answer":
+                check_no_secrets(args.answer)
+                row = find_row(rows, args.id)
+                row["status"] = "new"
+                row["answer"] = args.answer
+                row["updated_at"] = now_iso()
+                save_rows(store, rows)
+                print(f"answered {row['id']}")
+                return 0
+
+            if args.cmd in ("done", "fail"):
+                check_no_secrets(args.result)
+                row = find_row(rows, args.id)
+                row["status"] = "done" if args.cmd == "done" else "failed"
+                row["result"] = args.result
+                row["updated_at"] = now_iso()
+                save_rows(store, rows)
+                print(f"{row['status']} {row['id']}")
+                return 0
+    except (ValueError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

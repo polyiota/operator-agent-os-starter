@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Link instructions/GLOBAL.md into AI coding host config directories safely.
+
+Never overwrites an existing regular file. If a destination already exists as a
+regular file, bootstrap prints a clear notice and leaves it untouched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GLOBAL_SOURCE = REPO_ROOT / "instructions" / "GLOBAL.md"
+
+HOST_TARGETS = {
+    "claude": Path(".claude") / "CLAUDE.md",
+    "codex": Path(".codex") / "AGENTS.md",
+    "gemini": Path(".gemini") / "config" / "AGENTS.md",
+}
+
+
+def link_host(home: Path, host: str, dry_run: bool) -> str:
+    target = home / HOST_TARGETS[host]
+    if target.is_symlink():
+        current = target.resolve()
+        if current == GLOBAL_SOURCE.resolve():
+            return f"ok       {host:7s} {target} -> {GLOBAL_SOURCE}"
+        return f"conflict {host:7s} {target} points to {current} (remove manually to relink)"
+    if target.exists():
+        return f"skip     {host:7s} {target} is an existing regular file (not overwritten)"
+    if dry_run:
+        return f"plan     {host:7s} {target} -> {GLOBAL_SOURCE}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(GLOBAL_SOURCE)
+    return f"linked   {host:7s} {target} -> {GLOBAL_SOURCE}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Bootstrap Operator Agent OS symlinks.")
+    parser.add_argument("--dry-run", action="store_true", help="Show planned links without writing.")
+    parser.add_argument(
+        "--home",
+        type=Path,
+        default=Path.home(),
+        help="Target home directory (default: current user home).",
+    )
+    parser.add_argument(
+        "--hosts",
+        default="claude,codex,gemini",
+        help="Comma-separated hosts to link (claude,codex,gemini).",
+    )
+    args = parser.parse_args(argv)
+
+    if not GLOBAL_SOURCE.exists():
+        print(f"ERROR: missing source file {GLOBAL_SOURCE}", file=sys.stderr)
+        return 1
+
+    hosts = [h.strip().lower() for h in args.hosts.split(",") if h.strip()]
+    unknown = [h for h in hosts if h not in HOST_TARGETS]
+    if unknown:
+        print(f"ERROR: unknown host(s): {', '.join(unknown)}", file=sys.stderr)
+        return 1
+
+    conflicts = 0
+    for host in hosts:
+        status = link_host(args.home.expanduser(), host, args.dry_run)
+        print(status)
+        if status.startswith(("conflict", "skip")):
+            conflicts += 1
+
+    if conflicts and not args.dry_run:
+        print(
+            "\nNote: existing files or symlinks were preserved. Move or back them up if you want bootstrap to link them."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
